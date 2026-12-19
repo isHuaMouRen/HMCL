@@ -53,6 +53,7 @@ public final class LegacyFabricAPIInstallTask extends Task<GameInstancePatch> {
                 remote.getVersion().file().url(),
                 modsDirectory.resolve("legacy-fabric-api-" + remote.getVersion().version() + ".jar"),
                 remote.getVersion().file().getIntegrityCheck())
+                .setSegmentedDownloadEnabled(true)
         );
     }
 }

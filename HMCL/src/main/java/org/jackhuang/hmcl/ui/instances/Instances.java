@@ -92,6 +92,7 @@ public final class Instances {
         TaskExecutorDialogPane pane = new TaskExecutorDialogPane(TaskCancellationAction.NORMAL);
         pane.setTitle(i18n("modpack.download.title", file.file().filename()));
         TaskExecutor executor = new FileDownloadTask(downloadURLs, modpack)
+                .setSegmentedDownloadEnabled(file.source() == RemoteAddon.Source.MODRINTH)
                 .setName(file.name())
                 .whenComplete(Schedulers.javafx(), (@Nullable Exception e) -> {
                     if (e == null) {

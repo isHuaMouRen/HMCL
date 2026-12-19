@@ -58,6 +58,7 @@ public final class QuiltAPIInstallTask extends Task<GameInstancePatch> {
                 remote.getVersion().file().url(),
                 modsDirectory.resolve("quilt-api-" + remote.getVersion().version() + ".jar"),
                 remote.getVersion().file().getIntegrityCheck())
+                .setSegmentedDownloadEnabled(true)
         );
     }
 }

@@ -164,6 +164,7 @@ public class DownloadPage extends Control implements DecoratorPage {
         Controllers.taskDialog(
                 Task.composeAsync(() -> {
                     var task = new FileDownloadTask(file.file().url(), dest, file.file().getIntegrityCheck());
+                    task.setSegmentedDownloadEnabled(file.source() == RemoteAddon.Source.MODRINTH);
                     task.setName(file.name());
                     return task;
                 }),

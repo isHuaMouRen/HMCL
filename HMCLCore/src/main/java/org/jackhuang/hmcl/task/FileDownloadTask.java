@@ -8,11 +8,13 @@ import org.jackhuang.hmcl.util.DigestUtils;
 import org.jackhuang.hmcl.util.io.ChecksumMismatchException;
 import org.jackhuang.hmcl.util.io.CompressingUtils;
 import org.jackhuang.hmcl.util.io.FileUtils;
+import org.jackhuang.hmcl.util.io.IOUtils;
 import org.jackhuang.hmcl.util.io.UrlResponseInfo;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileSystem;
@@ -52,6 +54,8 @@ public class FileDownloadTask extends FetchTask<Void> {
     /// Optional expected checksum for downloaded and cached content.
     private final @Nullable IntegrityCheck integrityCheck;
     private boolean caching;
+    /// Enables parallel HTTP byte ranges when the server supplies safe range metadata.
+    private boolean segmentedDownloadEnabled;
     private Path candidate;
     private final ArrayList<IntegrityCheckHandler> integrityCheckHandlers = new ArrayList<>();
 
@@ -111,6 +115,21 @@ public class FileDownloadTask extends FetchTask<Void> {
 
     public void setCaching(boolean caching) {
         this.caching = caching;
+    }
+
+    /// Enables parallel HTTP range requests for this file, with automatic single-stream fallback.
+    ///
+    /// @param enabled whether segmented HTTP downloading is enabled
+    /// @return this task
+    public FileDownloadTask setSegmentedDownloadEnabled(boolean enabled) {
+        this.segmentedDownloadEnabled = enabled;
+        return this;
+    }
+
+    /// Reports whether parallel ranges are enabled for this task.
+    @Override
+    protected boolean supportsSegmentedDownload() {
+        return segmentedDownloadEnabled;
     }
 
     public FileDownloadTask setCandidate(Path candidate) {
@@ -176,6 +195,11 @@ public class FileDownloadTask extends FetchTask<Void> {
                 StandardOpenOption.TRUNCATE_EXISTING,
                 StandardOpenOption.CREATE);
         return new Context() {
+            /// Whether this temporary file has been prepared for concurrent range writes.
+            private boolean randomAccess;
+            /// Total length reserved for the segmented representation.
+            private long randomAccessLength = -1L;
+
             @Override
             public void reset() throws IOException {
                 if (digest != null) {
@@ -184,6 +208,8 @@ public class FileDownloadTask extends FetchTask<Void> {
 
                 fileOutput.truncate(0L);
                 fileOutput.position(0L);
+                randomAccess = false;
+                randomAccessLength = -1L;
             }
 
             @Override
@@ -196,6 +222,40 @@ public class FileDownloadTask extends FetchTask<Void> {
                 while (byteBuffer.hasRemaining()) {
                     //noinspection ResultOfMethodCallIgnored
                     fileOutput.write(byteBuffer);
+                }
+            }
+
+            @Override
+            public boolean prepareRandomAccess(long length) throws IOException {
+                if (length <= 0)
+                    return false;
+
+                fileOutput.truncate(0L);
+                fileOutput.position(length - 1);
+                ByteBuffer lastByte = ByteBuffer.allocate(1);
+                while (lastByte.hasRemaining()) {
+                    fileOutput.write(lastByte);
+                }
+
+                randomAccessLength = length;
+                randomAccess = true;
+                return true;
+            }
+
+            @Override
+            public void writeAt(long position, byte[] buffer, int offset, int len) throws IOException {
+                if (!randomAccess)
+                    throw new IOException("Random-access output has not been prepared");
+                if (position < 0 || position > randomAccessLength || len > randomAccessLength - position)
+                    throw new IOException("Byte range is outside the expected file size");
+
+                ByteBuffer byteBuffer = ByteBuffer.wrap(buffer, offset, len);
+                long writePosition = position;
+                while (byteBuffer.hasRemaining()) {
+                    int written = fileOutput.write(byteBuffer, writePosition);
+                    if (written < 0)
+                        throw new IOException("Unable to write byte range");
+                    writePosition += written;
                 }
             }
 
@@ -214,6 +274,14 @@ public class FileDownloadTask extends FetchTask<Void> {
                     return;
                 }
 
+                if (randomAccess) {
+                    long actualLength = Files.size(temp);
+                    if (actualLength != randomAccessLength) {
+                        deleteTempFile();
+                        throw new IOException("Unexpected segmented file size: " + actualLength + ", expected: " + randomAccessLength);
+                    }
+                }
+
                 boolean moved = false;
                 try {
                     for (IntegrityCheckHandler handler : integrityCheckHandlers) {
@@ -221,7 +289,21 @@ public class FileDownloadTask extends FetchTask<Void> {
                     }
 
                     if (checksum != null && !checksum.isEmpty()) {
-                        String actualChecksum = HexFormat.of().formatHex(digest.digest());
+                        String actualChecksum;
+                        if (randomAccess) {
+                            digest.reset();
+                            try (InputStream input = Files.newInputStream(temp)) {
+                                byte[] buffer = new byte[IOUtils.DEFAULT_BUFFER_SIZE];
+                                int len;
+                                while ((len = input.read(buffer)) >= 0) {
+                                    if (len > 0)
+                                        digest.update(buffer, 0, len);
+                                }
+                            }
+                            actualChecksum = HexFormat.of().formatHex(digest.digest());
+                        } else {
+                            actualChecksum = HexFormat.of().formatHex(digest.digest());
+                        }
                         if (!checksum.equalsIgnoreCase(actualChecksum)) {
                             throw new ChecksumMismatchException(algorithm, checksum, actualChecksum);
                         }

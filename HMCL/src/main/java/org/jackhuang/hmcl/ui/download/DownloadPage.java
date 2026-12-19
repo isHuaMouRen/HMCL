@@ -171,6 +171,7 @@ public class DownloadPage extends DecoratorAnimatedPage implements DecoratorPage
 
             Controllers.taskDialog(Task.composeAsync(() -> {
                 var task = new FileDownloadTask(downloadProvider.getDownloadCandidates(file.file().url()), dest);
+                task.setSegmentedDownloadEnabled(file.source() == RemoteAddon.Source.MODRINTH);
                 task.setName(file.name());
                 return task;
             }).whenComplete(Schedulers.javafx(), exception -> {

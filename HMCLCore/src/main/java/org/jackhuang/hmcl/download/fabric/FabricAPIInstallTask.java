@@ -58,6 +58,7 @@ public final class FabricAPIInstallTask extends Task<GameInstancePatch> {
                 remote.getVersion().file().url(),
                 modsDirectory.resolve("fabric-api-" + remote.getVersion().version() + ".jar"),
                 remote.getVersion().file().getIntegrityCheck())
+                .setSegmentedDownloadEnabled(true)
         );
     }
 }

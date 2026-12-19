@@ -18,10 +18,17 @@ import java.net.URLConnection;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -29,7 +36,7 @@ import java.util.regex.Pattern;
 import static org.jackhuang.hmcl.util.Lang.*;
 import static org.jackhuang.hmcl.util.logging.Logger.LOG;
 
-/// Downloads candidate URLs in order, with retries, HTTP caching, and supported range resumption.
+/// Downloads candidate URLs in order, with retries, HTTP caching, and optional HTTP range transfers.
 @NotNullByDefault
 public abstract class FetchTask<T extends @UnknownNullability Object> extends Task<T> {
 
@@ -62,6 +69,11 @@ public abstract class FetchTask<T extends @UnknownNullability Object> extends Ta
     protected abstract void useCachedResult(Path cachedFile) throws IOException;
 
     protected abstract EnumCheckETag shouldCheckETag();
+
+    /// Returns whether this task can write independent HTTP byte ranges concurrently.
+    protected boolean supportsSegmentedDownload() {
+        return false;
+    }
 
     private Context getContext() throws IOException {
         return getContext(null, false, null);
@@ -225,6 +237,37 @@ public abstract class FetchTask<T extends @UnknownNullability Object> extends Ta
         boolean hasPartialContent() {
             return countUncompressed > 0 && countUncompressed < contentLength;
         }
+
+        /// Validates a byte-range response against this representation and requested interval.
+        boolean canDownloadRange(UrlResponseInfo response, long start, long end) throws IOException {
+            if (response.responseCode() != HttpURLConnection.HTTP_PARTIAL
+                    || !url.equals(response.url())
+                    || ContentEncoding.fromHeaders(response.headers()) != ContentEncoding.IDENTITY)
+                return false;
+
+            long responseLength = response.headers().firstValueAsLong("content-length").orElse(-1L);
+            if (responseLength >= 0 && responseLength != end - start + 1)
+                return false;
+
+            if (strongETag != null) {
+                if (!strongETag.equals(response.headers().firstValue("etag").orElse(null)))
+                    return false;
+            } else if (!Objects.requireNonNull(this.lastModified).equals(response.headers().firstValue("last-modified").orElse(""))) {
+                return false;
+            }
+
+            Matcher matcher = CONTENT_RANGE_PATTERN.matcher(response.headers().firstValue("content-range").orElse(""));
+            if (!matcher.matches())
+                return false;
+
+            try {
+                return Long.parseLong(matcher.group(1)) == start
+                        && Long.parseLong(matcher.group(2)) == end
+                        && Long.parseLong(matcher.group(3)) == contentLength;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
     }
 
     private void download(Context context,
@@ -294,6 +337,7 @@ public abstract class FetchTask<T extends @UnknownNullability Object> extends Ta
         @Nullable HttpResumeContext resumeContext = null;
 
         @Nullable ArrayList<Exception> exceptions = null;
+        boolean segmentedDownloadDisabled = false;
 
         // If loading the cache fails, the cache should not be loaded again.
         boolean useCachedResult = true;
@@ -316,7 +360,9 @@ public abstract class FetchTask<T extends @UnknownNullability Object> extends Ta
                     WebURL currentURI = url;
 
                     LinkedHashMap<String, String> headers = new LinkedHashMap<>();
-                    headers.put("accept-encoding", "gzip");
+                    headers.put("accept-encoding", supportsSegmentedDownload() && !segmentedDownloadDisabled
+                            ? "identity"
+                            : "gzip");
 
                     boolean resumeRequested = resumeContext != null && resumeContext.hasPartialContent();
                     if (useCachedResult && checkETag && !resumeRequested)
@@ -433,6 +479,48 @@ public abstract class FetchTask<T extends @UnknownNullability Object> extends Ta
                             discardContext(context);
                             context = getContext(responseInfo, checkETag, bmclapiHash);
                             resumeContext = HttpResumeContext.of(responseInfo);
+                        }
+
+                        if (!resumeRequested
+                                && supportsSegmentedDownload()
+                                && !segmentedDownloadDisabled
+                                && resumeContext != null
+                                && resumeContext.contentLength >= MIN_SEGMENTED_FILE_SIZE
+                                && context.prepareRandomAccess(resumeContext.contentLength)) {
+                            closeHttpConnection(connection);
+                            connection = null;
+
+                            try {
+                                downloadHttpSegments(resumeContext, context, connectTimeout, readTimeout);
+                            } catch (SegmentedDownloadUnsupportedException e) {
+                                LOG.info("Server does not support safe segmented download for " + NetworkUtils.dropQuery(url) + ", falling back to a single connection");
+                                discardContext(context);
+                                context = null;
+                                resumeContext = null;
+                                segmentedDownloadDisabled = true;
+                                attemptsLimit++;
+                                continue;
+                            } catch (IOException | InterruptedException | RuntimeException | Error e) {
+                                if (context.broken) {
+                                    IOUtils.closeQuietly(context, e);
+                                    context = null;
+                                    resumeContext = null;
+                                }
+                                throw e;
+                            }
+
+                            try {
+                                context.withResult(true);
+                                context.close();
+                            } catch (IOException | RuntimeException | Error e) {
+                                context.withResult(false);
+                                IOUtils.closeQuietly(context, e);
+                                context = null;
+                                resumeContext = null;
+                                throw e;
+                            }
+                            context = null;
+                            return;
                         }
 
                         try {
@@ -573,6 +661,18 @@ public abstract class FetchTask<T extends @UnknownNullability Object> extends Ta
     private static final AtomicLong downloadSpeed = new AtomicLong(0L);
     public static final EventManager<SpeedEvent> SPEED_EVENT = new EventManager<>();
 
+    /// Minimum file length that makes the extra range requests worthwhile.
+    private static final long MIN_SEGMENTED_FILE_SIZE = 512L * 1024L;
+    /// Minimum byte-range length used to keep the request count bounded.
+    private static final long MIN_SEGMENT_SIZE = 256L * 1024L;
+    /// Maximum concurrent workers for one file.
+    private static final int MAX_SEGMENT_WORKERS_PER_FILE = 64;
+    /// Shared bound on active range requests, including concurrent files.
+    private static final int MAX_SEGMENT_CONNECTIONS = 64;
+    /// Executor dedicated to range workers so download tasks never wait on their own executor.
+    private static final ThreadPoolExecutor SEGMENT_EXECUTOR =
+            threadPool("DownloadSegment", true, MAX_SEGMENT_CONNECTIONS, 10, TimeUnit.SECONDS);
+
     static {
         timer.schedule(new TimerTask() {
             @Override
@@ -580,6 +680,254 @@ public abstract class FetchTask<T extends @UnknownNullability Object> extends Ta
                 SPEED_EVENT.fireEvent(new SpeedEvent(SPEED_EVENT, downloadSpeed.getAndSet(0)));
             }
         }, 0, 1000);
+    }
+
+    /// Downloads validated byte ranges concurrently into a random-access context.
+    private void downloadHttpSegments(
+            HttpResumeContext resume,
+            Context context,
+            Duration connectTimeout,
+            Duration readTimeout
+    ) throws IOException, InterruptedException {
+        long totalLength = resume.contentLength;
+        int workerCount = (int) Math.min(
+                MAX_SEGMENT_WORKERS_PER_FILE,
+                Math.max(2L, (totalLength + MIN_SEGMENT_SIZE - 1) / MIN_SEGMENT_SIZE));
+        int segmentCount = workerCount * 2;
+        AtomicLong nextSegment = new AtomicLong();
+        AtomicLong completedLength = new AtomicLong();
+        AtomicBoolean aborted = new AtomicBoolean();
+        Set<HttpURLConnection> activeConnections = ConcurrentHashMap.newKeySet();
+        Object progressLock = new Object();
+        CompletionService<Void> completionService = new ExecutorCompletionService<>(SEGMENT_EXECUTOR);
+        List<Future<Void>> futures = new ArrayList<>(workerCount);
+        boolean completed = false;
+
+        try {
+            for (int i = 0; i < workerCount; i++) {
+                futures.add(completionService.submit(() -> {
+                    while (!aborted.get() && !isCancelled()) {
+                        long segment = nextSegment.getAndIncrement();
+                        if (segment >= segmentCount)
+                            return null;
+
+                        long segmentBaseLength = totalLength / segmentCount;
+                        long remainder = totalLength % segmentCount;
+                        long start = segmentBaseLength * segment + Math.min(segment, remainder);
+                        long endExclusive = segmentBaseLength * (segment + 1) + Math.min(segment + 1, remainder);
+                        long end = endExclusive - 1;
+                        downloadHttpSegment(
+                                resume, context, start, end, connectTimeout, readTimeout,
+                                activeConnections, aborted);
+
+                        long downloaded = completedLength.addAndGet(end - start + 1);
+                        synchronized (progressLock) {
+                            updateProgress(downloaded, totalLength);
+                        }
+                    }
+                    return null;
+                }));
+            }
+
+            int finishedWorkers = 0;
+            while (finishedWorkers < futures.size()) {
+                if (isCancelled())
+                    throw new InterruptedException();
+
+                @Nullable Future<Void> future = completionService.poll(100L, TimeUnit.MILLISECONDS);
+                if (future == null)
+                    continue;
+
+                finishedWorkers++;
+                try {
+                    future.get();
+                } catch (ExecutionException e) {
+                    @Nullable Throwable cause = e.getCause();
+                    if (cause instanceof SegmentedDownloadUnsupportedException unsupported) {
+                        throw unsupported;
+                    } else if (cause instanceof FileNotFoundException notFound) {
+                        throw notFound;
+                    } else if (cause instanceof IOException ioException) {
+                        throw ioException;
+                    } else if (cause instanceof InterruptedException interrupted) {
+                        throw interrupted;
+                    } else if (cause instanceof RuntimeException runtimeException) {
+                        throw runtimeException;
+                    } else if (cause instanceof Error error) {
+                        throw error;
+                    } else {
+                        throw new IOException("Segmented download failed", cause);
+                    }
+                }
+            }
+
+            if (isCancelled())
+                throw new InterruptedException();
+            if (completedLength.get() != totalLength)
+                throw new IOException("Incomplete segmented download: " + completedLength.get() + " of " + totalLength + " bytes");
+
+            updateProgress(totalLength, totalLength);
+            completed = true;
+        } finally {
+            if (!completed) {
+                aborted.set(true);
+                activeConnections.forEach(FetchTask::closeHttpConnection);
+
+                boolean interrupted = false;
+                for (Future<Void> future : futures) {
+                    boolean finished = false;
+                    while (!finished) {
+                        try {
+                            future.get();
+                            finished = true;
+                        } catch (InterruptedException e) {
+                            interrupted = true;
+                        } catch (ExecutionException | CancellationException e) {
+                            finished = true;
+                        }
+                    }
+                }
+                if (interrupted)
+                    Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /// Downloads one byte range, retrying transient failures and rejecting mismatched content.
+    private void downloadHttpSegment(
+            HttpResumeContext resume,
+            Context context,
+            long start,
+            long end,
+            Duration connectTimeout,
+            Duration readTimeout,
+            Set<HttpURLConnection> activeConnections,
+            AtomicBoolean aborted
+    ) throws IOException, InterruptedException {
+        for (int attempt = 0; attempt <= DEFAULT_RETRY; attempt++) {
+            if (aborted.get() || isCancelled())
+                throw new InterruptedException();
+
+            @Nullable HttpURLConnection connection = null;
+            try {
+                connection = openHttpRangeConnection(resume, start, end, connectTimeout, readTimeout);
+                activeConnections.add(connection);
+
+                if (aborted.get() || isCancelled())
+                    throw new InterruptedException();
+
+                UrlResponseInfo response = UrlResponseInfo.of(connection);
+                if (response.responseCode() == HttpURLConnection.HTTP_OK)
+                    throw new SegmentedDownloadUnsupportedException("Server ignored the Range header");
+                if (response.responseCode() == 416)
+                    throw new SegmentedDownloadUnsupportedException("Server rejected a requested byte range");
+                if (response.responseCode() / 100 != 2)
+                    throw response.responseCode() == HttpURLConnection.HTTP_NOT_FOUND
+                            ? new FileNotFoundException(resume.url.toString())
+                            : new ResponseCodeException(resume.url, response.responseCode());
+                if (!resume.canDownloadRange(response, start, end))
+                    throw new SegmentedDownloadUnsupportedException("Server returned an invalid or inconsistent byte range");
+
+                long expectedLength = end - start + 1;
+                long position = start;
+                byte[] buffer = new byte[IOUtils.DEFAULT_BUFFER_SIZE];
+                try (InputStream input = connection.getInputStream()) {
+                    while (true) {
+                        if (aborted.get() || isCancelled())
+                            throw new InterruptedException();
+
+                        int len = input.read(buffer);
+                        if (len < 0)
+                            break;
+                        if (len > end - position + 1)
+                            throw new SegmentedDownloadUnsupportedException("Server sent more data than requested");
+
+                        try {
+                            context.writeAt(position, buffer, 0, len);
+                        } catch (IOException e) {
+                            context.broken = true;
+                            throw e;
+                        }
+
+                        position += len;
+                        updateDownloadSpeed(len);
+                    }
+                }
+
+                if (position - start != expectedLength)
+                    throw new IOException("Unexpected range length: " + (position - start) + ", expected: " + expectedLength);
+
+                return;
+            } catch (SegmentedDownloadUnsupportedException | FileNotFoundException e) {
+                throw e;
+            } catch (InterruptedException e) {
+                throw e;
+            } catch (IOException e) {
+                if (attempt == DEFAULT_RETRY)
+                    throw e;
+                Thread.sleep(200L);
+            } finally {
+                if (connection != null) {
+                    activeConnections.remove(connection);
+                    closeHttpConnection(connection);
+                }
+            }
+        }
+    }
+
+    /// Opens a single range request while following HTTP redirects.
+    private HttpURLConnection openHttpRangeConnection(
+            HttpResumeContext resume,
+            long start,
+            long end,
+            Duration connectTimeout,
+            Duration readTimeout
+    ) throws IOException {
+        WebURL currentURI = resume.url;
+        for (int redirects = 0; ; redirects++) {
+            HttpURLConnection connection = NetworkUtils.createHttpConnection(currentURI);
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout((int) connectTimeout.toMillis());
+            connection.setReadTimeout((int) readTimeout.toMillis());
+            connection.setRequestProperty("accept-encoding", "identity");
+            connection.setRequestProperty("range", "bytes=" + start + "-" + end);
+            connection.setRequestProperty("if-range", resume.ifRange());
+
+            int responseCode;
+            try {
+                responseCode = connection.getResponseCode();
+            } catch (IOException e) {
+                closeHttpConnection(connection);
+                throw e;
+            }
+
+            if (responseCode >= 300 && responseCode <= 308 && responseCode != 306 && responseCode != 304) {
+                if (redirects >= 20) {
+                    closeHttpConnection(connection);
+                    throw new IOException("Too much redirects while downloading a byte range");
+                }
+
+                @Nullable String location = connection.getHeaderField("Location");
+                closeHttpConnection(connection);
+                if (StringUtils.isBlank(location))
+                    throw new IOException("Redirected to an empty location while downloading a byte range");
+
+                WebURL target = currentURI.resolve(location);
+                if (!NetworkUtils.isHttpUri(target))
+                    throw new IOException("Redirected to non-HTTP URL: " + target);
+                currentURI = target;
+            } else {
+                return connection;
+            }
+        }
+    }
+
+    /// Describes a server response that cannot be safely used for parallel ranges.
+    private static final class SegmentedDownloadUnsupportedException extends IOException {
+        /// Creates an exception for an unsupported or inconsistent range response.
+        private SegmentedDownloadUnsupportedException(String message) {
+            super(message);
+        }
     }
 
     private static void updateDownloadSpeed(long speed) {
@@ -649,6 +997,25 @@ public abstract class FetchTask<T extends @UnknownNullability Object> extends Ta
         public abstract void reset() throws IOException;
 
         public abstract void write(byte[] buffer, int offset, int len) throws IOException;
+
+        /// Prepares the output for concurrent writes at absolute byte positions.
+        ///
+        /// @param length expected total output length
+        /// @return whether random-access writes are supported
+        public boolean prepareRandomAccess(long length) throws IOException {
+            return false;
+        }
+
+        /// Writes bytes at an absolute output position.
+        ///
+        /// @param position destination byte offset
+        /// @param buffer source bytes
+        /// @param offset source buffer offset
+        /// @param len number of source bytes
+        /// @throws IOException if random-access writes are unsupported or fail
+        public void writeAt(long position, byte[] buffer, int offset, int len) throws IOException {
+            throw new IOException("Random-access writes are unsupported");
+        }
 
         @Override
         public abstract void close() throws IOException;

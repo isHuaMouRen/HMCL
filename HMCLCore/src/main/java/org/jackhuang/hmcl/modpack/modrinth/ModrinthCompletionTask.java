@@ -151,7 +151,8 @@ public class ModrinthCompletionTask extends Task<Void> {
             DownloadProvider downloadProvider = dependency.getDownloadProvider();
             var task = new FileDownloadTask(
                     downloadProvider.getDownloadCandidates(file.downloads()),
-                    filePath);
+                    filePath)
+                    .setSegmentedDownloadEnabled(isModrinthDownloadUrl(file.downloads().get(0)));
             task.setCacheRepository(dependency.getCacheRepository());
             task.setCaching(true);
             dependencies.add(task.withCounter("hmcl.modpack.download"));
@@ -161,6 +162,12 @@ public class ModrinthCompletionTask extends Task<Void> {
             getProperties().put("total", dependencies.size());
             notifyPropertiesChanged();
         }
+    }
+
+    /// Returns whether a manifest URL points to Modrinth's CDN or its configured mirror.
+    private static boolean isModrinthDownloadUrl(String url) {
+        return url.startsWith("https://cdn.modrinth.com/")
+                || url.startsWith("https://mod.mcimirror.top/data/");
     }
 
     @Override
